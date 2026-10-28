@@ -1,7 +1,7 @@
+import 'dotenv/config';
 import express from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -15,8 +15,6 @@ import bannerRouter from './routes/bannerRouter.js';
 import chatRouter from './routes/chatRouter.js';
 import adminRouter from './routes/adminRouter.js';
 import cookieParser from 'cookie-parser';
-
-dotenv.config();
 
 const app = express();
 
