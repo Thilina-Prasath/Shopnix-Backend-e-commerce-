@@ -161,11 +161,57 @@ export async function searchProducts(req,res){
     }
 }
 
+const FOOTWEAR_SUBCATEGORIES = [
+    "Shoes",
+    "Sneakers",
+    "Casual Shoes",
+    "Formal Shoes",
+    "Sports Shoes",
+    "Boots",
+    "Sandals",
+    "Slippers",
+    "Heels",
+    "Flats",
+];
+
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function exactInsensitiveRegex(value) {
+    return new RegExp(`^${escapeRegex(value)}$`, "i");
+}
+
 export async function getProductsByCategory(req,res){
     try {
-        const categoryName = req.params.category;
-        
-        const products = await Product.find({ category: categoryName });
+        const categoryName = (req.params.category || "").trim();
+        const subCategory = typeof req.query.subCategory === "string"
+            ? req.query.subCategory.trim()
+            : "";
+
+        if (!categoryName) {
+            return res.json([]);
+        }
+
+        const categoryCondition = categoryName.toLowerCase() === "footwear"
+            ? {
+                $or: [
+                    { category: exactInsensitiveRegex(categoryName) },
+                    { subCategory: { $in: FOOTWEAR_SUBCATEGORIES.map(exactInsensitiveRegex) } }
+                ]
+            }
+            : { category: exactInsensitiveRegex(categoryName) };
+
+        const query = subCategory
+            ? {
+                $and: [
+                    categoryCondition,
+                    { subCategory: exactInsensitiveRegex(subCategory) }
+                ]
+            }
+            : categoryCondition;
+
+        const products = await Product.find(query);
         
         res.json(products);
     } catch (error) {
