@@ -18,6 +18,8 @@ import cookieParser from 'cookie-parser';
 
 const app = express();
 
+app.set("trust proxy", 1);
+
 // 1. Helmet - Security Headers
 app.use(helmet());
 
