@@ -1,119 +1,189 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import Product from "../models/product.js"; // ඔයාගේ Product Model එකට අදාල නිවැරදි path එක දෙන්න
+import crypto from 'crypto';
+import mongoose from 'mongoose';
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// ── 1. Tools (Function Declarations) නිර්මාණය කිරීම ─────────────────────
-const tools = [
-    {
-        functionDeclarations: [
-            {
-                name: "searchProducts",
-                description: "Search for products in the Shopnix store. Use this when a user asks for products below a certain price, specific categories, or general item searches.",
-                parameters: {
-                    type: "object",
-                    properties: {
-                        maxPrice: {
-                            type: "number",
-                            description: "Maximum price of the product in Rs."
-                        },
-                        category: {
-                            type: "string",
-                            description: "Product category (e.g., 'Clothing', 'Footwear', 'Accessories', 'Sportswear')"
-                        }
-                    }
-                }
-            }
-        ]
+const ensureDbConnected = (res) => {
+    if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+        res.status(503).json({ error: 'Database is not connected yet' });
+        return false;
     }
-];
-
-// ── 2. Database එකෙන් දත්ත ගන්නා Function එක ─────────────────────────
-async function searchProducts({ maxPrice, category }) {
-    const query = {};
-
-    // ඔයාගේ Database schema එකේ 'price' කියන නම තිබෙන පරිදි මෙය සකසා ඇත
-    if (maxPrice) {
-        query.price = { $lte: maxPrice };
-    }
-    if (category) {
-        // අකුරු වල (case) වෙනස්කම් නොසලකා හැරීමට Regex භාවිතා කිරීම
-        query.category = { $regex: new RegExp(category, "i") };
-    }
-
-    const products = await Product.find(query).limit(8);
-
-    // AI එකට තේරුම් ගැනීමට පහසු වන පරිදි දත්ත සකස් කිරීම
-    return products.map(p => ({
-        name: p.name,
-        price: p.price,
-        category: p.category,
-        description: p.description || "Premium product from Shopnix"
-    }));
-}
-
-const availableFunctions = {
-    searchProducts
+    return true;
 };
 
-// ── 3. ප්‍රධාන Chat Controller එක ───────────────────────────────────────
-export async function handleChat(req, res) {
-    try {
-        const { message, history } = req.body;
+// Internal API Key check for requests coming from shopnix-bot/actions/actions.py
+export const verifyBotKey = (req, res, next) => {
+    const expectedKey = process.env.BOT_API_KEY;
+    if (!expectedKey) {
+        console.error('BOT_API_KEY is missing in backend environment variables');
+        return res.status(500).json({ error: 'Bot API key is not configured' });
+    }
 
-        if (!message) {
-            return res.status(400).json({ error: "Message is required" });
+    const providedKey = String(req.header('x-bot-api-key') || '');
+    const expectedBuf = Buffer.from(expectedKey, 'utf8');
+    const providedBuf = Buffer.from(providedKey, 'utf8');
+
+    if (
+        expectedBuf.length !== providedBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+        return res.status(401).json({ error: 'Unauthorized bot request' });
+    }
+
+    next();
+};
+
+// POST /api/chat — Frontend -> Backend -> Rasa
+export const handleChat = async (req, res) => {
+    try {
+        const { sender, message } = req.body;
+
+        if (!message || !String(message).trim()) {
+            return res.status(400).json({ error: 'Message is required' });
         }
 
-        const model = genAI.getGenerativeModel({
-            model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
-            systemInstruction: `You are the friendly and professional customer support assistant for 'Shopnix', a premium e-commerce platform. 
-            Your guidelines:
-            1. Keep your answers helpful and polite.
-            2. Use the 'searchProducts' tool whenever the user asks for item recommendations, prices, or discounts.
-            3. IMPORTANT: When the tool returns a list of products, SHOW ALL of them to the user using a clear bulleted list. Do not hide or summarize the products.
-            4. Never invent or hallucinate product names or prices. Always rely on the tool results.
-            5. Format responses clearly.`,
-            tools: tools
+        // Windows Node.js fetch එක IPv6 (::1) වලට යන එක වළක්වන්න 127.0.0.1 පාවිච්චි කරලා තියෙනවා
+        const rasaBaseUrl = (process.env.RASA_URL || 'http://127.0.0.1:5005').replace(/\/+$/, '');
+        const senderId = String(sender || req.user?._id || 'guest');
+
+        const rasaRes = await fetch(`${rasaBaseUrl}/webhooks/rest/webhook`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'ngrok-skip-browser-warning': '1',
+            },
+            body: JSON.stringify({
+                sender: senderId,
+                message: String(message).trim(),
+            }),
+            signal: AbortSignal.timeout(30000),
         });
 
-        const chat = model.startChat({ history: history || [] });
-
-        // පරිශීලකයාගේ පණිවිඩය යැවීම
-        let result = await chat.sendMessage(message);
-        let response = result.response;
-
-        // AI එක විසින් Function එකක් Call කළ යුතු දැයි පරීක්ෂා කිරීම
-        const functionCalls = response.functionCalls();
-
-        if (functionCalls && functionCalls.length > 0) {
-            const call = functionCalls[0];
-            const fn = availableFunctions[call.name];
-
-            if (!fn) {
-                throw new Error(`Unknown function requested: ${call.name}`);
-            }
-
-            // Database එක හරහා Function එක Run කිරීම
-            const functionResult = await fn(call.args);
-
-            // ලබාගත් දත්ත නැවත AI එක වෙත යැවීම
-            result = await chat.sendMessage([{
-                functionResponse: {
-                    name: call.name,
-                    response: { products: functionResult }
-                }
-            }]);
-
-            response = result.response;
+        if (!rasaRes.ok) {
+            const errText = await rasaRes.text();
+            console.error('Rasa server error:', rasaRes.status, errText);
+            return res.status(502).json({ error: 'Chatbot server error' });
         }
 
-        // අවසාන පිළිතුර ලබා ගැනීම
-        const responseText = response.text();
-        res.status(200).json({ reply: responseText });
-
+        const botReplies = await rasaRes.json();
+        return res.status(200).json(Array.isArray(botReplies) ? botReplies : []);
     } catch (error) {
-        console.error("Gemini API Error:", error);
-        res.status(500).json({ error: "Failed to process chat request. Please try again later." });
+        console.error('Chat controller error:', error.message);
+        return res.status(500).json({
+            error: 'Failed to reach chatbot server',
+        });
     }
-}
+};
+
+// GET /api/chat/bot/order?orderId=CBC00002
+export const getOrderStatusForBot = async (req, res) => {
+    if (!ensureDbConnected(res)) return;
+
+    const orderId = String(req.query.orderId || '').trim();
+    if (!orderId) {
+        return res.status(400).json({ error: 'orderId is required' });
+    }
+
+    try {
+        const order = await mongoose.connection.db.collection('orders').findOne({
+            orderId: { $regex: `^${escapeRegex(orderId)}$`, $options: 'i' },
+        });
+
+        if (!order) {
+            return res.status(404).json({ found: false });
+        }
+
+        return res.status(200).json({
+            found: true,
+            orderId: order.orderId || orderId,
+            status: order.orderStatus || order.status || 'Processing',
+        });
+    } catch (error) {
+        console.error('Bot order lookup error:', error.message);
+        return res.status(500).json({ error: 'Database query failed' });
+    }
+};
+
+// GET /api/chat/bot/product?name=Nike%20Motiva%202
+export const getProductInfoForBot = async (req, res) => {
+    if (!ensureDbConnected(res)) return;
+
+    const name = String(req.query.name || '').trim();
+    if (!name) {
+        return res.status(400).json({ error: 'Product name is required' });
+    }
+
+    try {
+        const product = await mongoose.connection.db.collection('products').findOne({
+            name: { $regex: escapeRegex(name), $options: 'i' },
+        });
+
+        if (!product) {
+            return res.status(404).json({ found: false });
+        }
+
+        return res.status(200).json({
+            found: true,
+            product: {
+                name: product.name || name,
+                price: product.price ?? null,
+                colors: Array.isArray(product.colors) ? product.colors : [],
+            },
+        });
+    } catch (error) {
+        console.error('Bot product lookup error:', error.message);
+        return res.status(500).json({ error: 'Database query failed' });
+    }
+};
+
+// GET /api/chat/bot/products/filter?op=gt&amount=20000&limit=10
+export const filterProductsByPriceForBot = async (req, res) => {
+    if (!ensureDbConnected(res)) return;
+
+    const rawOp = String(req.query.op || 'lte').toLowerCase();
+    const opMap = { gt: '$gt', lt: '$lt', lte: '$lte' };
+    const mongoOp = opMap[rawOp];
+
+    if (!mongoOp) {
+        return res.status(400).json({ error: 'Invalid op. Use gt, lt, or lte.' });
+    }
+
+    const rawAmount = String(req.query.amount ?? '').trim();
+    const amount = Number(rawAmount);
+    if (!rawAmount || !Number.isFinite(amount) || amount < 0) {
+        return res.status(400).json({ error: 'Valid non-negative amount is required' });
+    }
+
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 25);
+
+    try {
+        const pipeline = [
+            {
+                $addFields: {
+                    _numericPrice: {
+                        $convert: {
+                            input: '$price',
+                            to: 'double',
+                            onError: null,
+                            onNull: null,
+                        },
+                    },
+                },
+            },
+            { $match: { _numericPrice: { $ne: null, [mongoOp]: amount } } },
+            { $sort: { _numericPrice: 1 } },
+            { $limit: limit },
+            { $project: { _id: 0, name: 1, price: '$_numericPrice' } },
+        ];
+
+        const products = await mongoose.connection.db
+            .collection('products')
+            .aggregate(pipeline)
+            .toArray();
+
+        return res.status(200).json({ products });
+    } catch (error) {
+        console.error('Bot price filter error:', error.message);
+        return res.status(500).json({ error: 'Database query failed' });
+    }
+};
