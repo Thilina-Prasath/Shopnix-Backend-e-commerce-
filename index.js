@@ -26,8 +26,7 @@ app.use(helmet());
 // 2. Data Parsing
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json({ limit: '10mb' }));
-app.use(cookieParser())
-
+app.use(cookieParser());
 
 // 3. CORS - Frontend Access
 const envOrigins = (process.env.FRONTEND_URL || '')
@@ -52,6 +51,26 @@ app.use(cors({
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     credentials: true
 }));
+
+// Health Check (before rate limiter, JWT middleware, and /api routes)
+const DB_STATES = {
+    0: "disconnected",
+    1: "connected",
+    2: "connecting",
+    3: "disconnecting",
+};
+
+app.get("/health", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const dbState = DB_STATES[mongoose.connection.readyState] || "unknown";
+
+    res.status(200).json({
+        ok: true,
+        db: dbState,
+        uptimeSeconds: Math.floor(process.uptime()),
+        timestamp: new Date().toISOString(),
+    });
+});
 
 // 4. Rate Limiting - DDoS Protection
 const limiter = rateLimit({
@@ -104,7 +123,7 @@ app.use(async (req, res, next) => {
     next();
 });
 
-// 6. Require Auth Middleware 
+// 6. Require Auth Middleware
 const requireAuth = (req, res, next) => {
     if (!req.user) {
         return res.status(401).json({
@@ -121,12 +140,7 @@ const requireAdmin = (req, res, next) => {
     next();
 };
 
-// 7. MongoDB Connection
-mongoose.connect(process.env.MONGODB_URL)
-    .then(() => console.log("Connected to MongoDB"))
-    .catch((err) => console.log("MongoDB connection failed:", err));
-
-// 8. API Routes
+// 7. API Routes
 app.use("/api/products", productRouter);
 app.use("/api/users", userRouter);
 app.use("/api/banner", bannerRouter);
@@ -138,8 +152,26 @@ app.use("/api/orders", requireAuth, orderRouter);
 app.use("/api/reviews", reviewRouter);
 app.use("/api/upload", requireAuth, uploadRouter);
 
-// 9. Server Listen
+// 8. Connect MongoDB First, Then Start Server
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-    console.log(`Server is running securely on port ${PORT}`);
-});
+
+async function startServer() {
+    if (!process.env.MONGODB_URL) {
+        console.error("MONGODB_URL is missing in environment variables");
+        process.exit(1);
+    }
+
+    try {
+        await mongoose.connect(process.env.MONGODB_URL);
+        console.log("Connected to MongoDB");
+
+        app.listen(PORT, () => {
+            console.log(`Server is running securely on port ${PORT}`);
+        });
+    } catch (err) {
+        console.error("MongoDB connection failed:", err.message);
+        process.exit(1);
+    }
+}
+
+startServer();
